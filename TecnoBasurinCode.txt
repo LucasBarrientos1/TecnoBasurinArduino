@@ -1,0 +1,175 @@
+#include <HX711.h>
+#include <Servo.h>
+
+// --- Pines de la balanza (HX711) ---
+const int PIN_HX711_DT  = 2;
+const int PIN_HX711_SCK = 3;
+
+// --- Pines del sensor ultrasónico (HC-SR04) ---
+const int PIN_TRIG = 4;
+const int PIN_ECHO = 5;
+
+// --- Pin del sensor inductivo ---
+const int PIN_INDUCTIVO = 6;
+
+// --- Pines de los servomotores ---
+const int PIN_SERVO_MG996R = 9;
+const int PIN_SERVO_SG90_1 = 10;
+const int PIN_SERVO_SG90_2 = 11;
+
+// --- Parámetros de detección y tiempos (ajustables) ---
+const float UMBRAL_PESO_G = 0.5;               // Detecta presencia desde 0.5 g
+const float PESO_MUY_PESADO_G = 100.0;         // A partir de este peso se considera "muy pesado"
+const float FACTOR_CALIBRACION = 420.0;        // Ajustar según calibración real de tu celda
+const unsigned long TIEMPO_ESPERA_MS = 2000;   // Espera antes de mover el MG996R (2 segundos)
+
+// --- Ángulos de reposo y acción ---
+const int ANGULO_NEUTRO_MG996R = 90;
+const int ANGULO_MG996R_ACTIVO = 45;
+
+const int ANGULO_SG90_MIN = 0;
+const int ANGULO_SG90_MAX = 180;
+const int PASO_SG90 = 5;
+const int RETARDO_PASO_SG90_MS = 15;
+
+HX711 balanza;
+Servo servoMG996R;
+Servo servoSG90_1;
+Servo servoSG90_2;
+
+float medirDistanciaCm() {
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+
+  long duracion = pulseIn(PIN_ECHO, HIGH, 30000);
+  if (duracion == 0) {
+    return -1.0;
+  }
+  return (duracion * 0.0343f) / 2.0f;
+}
+
+void llevarTodoAReposo() {
+  servoMG996R.write(ANGULO_NEUTRO_MG996R);
+  servoSG90_1.write(ANGULO_SG90_MIN);
+  servoSG90_2.write(ANGULO_SG90_MIN);
+}
+
+// Mueve un SG90 de 0° a 180° y luego regresa a 0°
+void girarIdaYVueltaSG90(Servo &servoSG90) {
+  for (int ang = ANGULO_SG90_MIN; ang <= ANGULO_SG90_MAX; ang += PASO_SG90) {
+    servoSG90.write(ang);
+    delay(RETARDO_PASO_SG90_MS);
+  }
+  servoSG90.write(ANGULO_SG90_MAX);
+  delay(250);
+
+  for (int ang = ANGULO_SG90_MAX; ang >= ANGULO_SG90_MIN; ang -= PASO_SG90) {
+    servoSG90.write(ang);
+    delay(RETARDO_PASO_SG90_MS);
+  }
+  servoSG90.write(ANGULO_SG90_MIN);
+}
+
+void ejecutarSecuenciaClasificacion(float pesoGramos, bool esMetal, float distanciaCm) {
+  bool esMuyPesado = (pesoGramos >= PESO_MUY_PESADO_G);
+
+  Serial.print("Estado -> Muy pesado: ");
+  Serial.print(esMuyPesado ? "SI" : "NO");
+  Serial.print(" | Metal: ");
+  Serial.print(esMetal ? "SI" : "NO");
+  Serial.print(" | Distancia: ");
+  Serial.print(distanciaCm, 1);
+  Serial.println(" cm");
+
+  // 1. Esperar unos segundos tras detectar antes de mover el MG996R
+  Serial.print("Esperando ");
+  Serial.print(TIEMPO_ESPERA_MS / 1000.0f, 1);
+  Serial.println(" s antes de mover MG996R...");
+  delay(TIEMPO_ESPERA_MS);
+
+  // 2. Mover MG996R (se mantiene como estaba)
+  Serial.println("Moviendo MG996R...");
+  servoMG996R.write(ANGULO_MG996R_ACTIVO);
+  delay(800);
+
+  // 3. Reglas de los servos SG90 (0 -> 180 -> 0)
+  // - Muy pesado y NO metálico -> mueve SG90 #1
+  // - Liviano y metálico -> mueve SG90 #2
+  // - Muy pesado y metálico -> no mueve ninguno de los dos SG90
+  if (esMuyPesado && !esMetal) {
+    Serial.println("Accion: Muy pesado y NO metalico -> SG90 #1 de 0 a 180 y vuelta a 0");
+    girarIdaYVueltaSG90(servoSG90_1);
+  } else if (!esMuyPesado && esMetal) {
+    Serial.println("Accion: Liviano y metalico -> SG90 #2 de 0 a 180 y vuelta a 0");
+    girarIdaYVueltaSG90(servoSG90_2);
+  } else if (esMuyPesado && esMetal) {
+    Serial.println("Accion: Muy pesado y metalico -> NO mueve ningun SG90");
+    delay(800);
+  } else {
+    Serial.println("Accion: Liviano y NO metalico -> sin accion extra en SG90");
+    delay(800);
+  }
+
+  // 4. Volver a reposo
+  Serial.println("Regresando a posicion de reposo...");
+  llevarTodoAReposo();
+  delay(500);
+}
+
+void setup() {
+  Serial.begin(9600);
+  delay(500);
+  Serial.println("Iniciando sistema...");
+
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  pinMode(PIN_INDUCTIVO, INPUT_PULLUP);
+
+  servoMG996R.attach(PIN_SERVO_MG996R);
+  servoSG90_1.attach(PIN_SERVO_SG90_1);
+  servoSG90_2.attach(PIN_SERVO_SG90_2);
+  llevarTodoAReposo();
+
+  balanza.begin(PIN_HX711_DT, PIN_HX711_SCK);
+  balanza.set_scale(FACTOR_CALIBRACION);
+
+  if (balanza.wait_ready_timeout(2000)) {
+    balanza.tare();
+    Serial.println("HX711 listo y tarado en 0 g.");
+  } else {
+    Serial.println("Aviso: HX711 no respondio a tiempo, revisa cableado.");
+  }
+
+  Serial.println("Sistema listo. Esperando objeto (>= 0.5 g)...");
+}
+
+void loop() {
+  if (!balanza.is_ready()) {
+    delay(100);
+    return;
+  }
+
+  float pesoGramos = balanza.get_units(3);
+
+  if (pesoGramos >= UMBRAL_PESO_G) {
+    float distanciaCm = medirDistanciaCm();
+    bool detectaMetal = (digitalRead(PIN_INDUCTIVO) == LOW);
+
+    Serial.print("Objeto detectado! Peso: ");
+    Serial.print(pesoGramos, 2);
+    Serial.println(" g");
+
+    ejecutarSecuenciaClasificacion(pesoGramos, detectaMetal, distanciaCm);
+
+    // Espera a que se retire el objeto para no repetir la secuencia enseguida
+    while (balanza.is_ready() && balanza.get_units(2) >= UMBRAL_PESO_G) {
+      delay(100);
+    }
+    delay(300);
+  }
+
+  delay(150);
+}
